@@ -8401,7 +8401,10 @@ class VideoBackend:
             accelerator_verdict_keeps_gpu,
             usable_or_recorded_failure,
             ensure_h3_sd_cpp_binary,
+            accelerator_runtime_failed,
             fallback_accelerator_for,
+            h3_install_accelerator,
+            windows_rocm_build_skipped,
             note_accelerator_runtime_failure,
             preferred_accelerator,
             selected_card_identity,
@@ -8443,7 +8446,18 @@ class VideoBackend:
         allow_install = _install_allowed() and not local_files_only
         # Read back per card, as it is recorded, so one card's failure does not divert another.
         selected_card = selected_card_identity(gpu_ordinal)
-        requested_accelerator = _install_accelerator_for(target.backend)
+        torch_accelerator = _install_accelerator_for(target.backend)
+        # Windows ROCm: the mirror's Vulkan build carries the H3 patches, the upstream ROCm one does not.
+        requested_accelerator = h3_install_accelerator(torch_accelerator, selected_card)
+        # Rung back to the replaced ROCm build, skipped when the Windows ROCm skip policy or a recorded
+        # ROCm failure on this card says so.
+        h3_vulkan_replaced = (
+            torch_accelerator
+            if requested_accelerator != torch_accelerator
+            and not windows_rocm_build_skipped()
+            and not accelerator_runtime_failed(torch_accelerator, selected_card)
+            else None
+        )
         accelerator = preferred_accelerator(requested_accelerator, selected_card)
         if accelerator != requested_accelerator:
             logger.warning(
@@ -8481,7 +8495,11 @@ class VideoBackend:
                 accelerator_probe_ran = bool(binary) and decided_accelerator == accelerator
             listed_accelerator = accelerator_verdict_keeps_gpu(accelerator_verdict)
             if not accelerator_verdict:
-                fallback = fallback_accelerator_for(accelerator)
+                fallback = (
+                    h3_vulkan_replaced
+                    if h3_vulkan_replaced and accelerator == requested_accelerator
+                    else fallback_accelerator_for(accelerator)
+                )
                 # The CPU rung is the branch below, which also releases the GPU placement.
                 if fallback and fallback != "cpu":
                     # Before the fallback ensure replaces the tree and its bundle tag.
@@ -14514,6 +14532,13 @@ class VideoBackend:
             del pipe
             clear_gpu_cache()
             raise RuntimeError("Video load was cancelled or superseded.")
+        # ROCm: patch embed as a matmul (cold MIOpen search fails at 16384+ patches). Install before placement
+        # so offload hooks wrap it; this loader never reaches the conventional path's call.
+        try:
+            from .diffusion_patch_embed import install_patch_embed_linear
+            install_patch_embed_linear(pipe, umem_target, logger = logger, rocm_only = True)
+        except Exception as exc:  # noqa: BLE001 - the stock Conv3d patch embed stays
+            logger.warning("video.patch_embed_linear: not installed: %s", exc)
         # Before placement: the dense pin must know about speed "off" to decline it.
         effective_speed = resolve_speed_mode(speed_mode, is_gguf = False, dense_default = SPEED_DEFAULT)
         h3_vae_speed = effective_speed
@@ -14888,6 +14913,11 @@ class VideoBackend:
                                 (denoiser_bytes + others_bytes) / 1e9,
                             )
 
+        if te_streamed == "stream_lazy":
+            from .video_minimax_h3_te import start_h3_te_prefetch
+            start_h3_te_prefetch(
+                getattr(pipe, "text_encoder", None), after = block_pinner, logger = logger
+            )
         # Speed layer applied here after offload (compile needs denoiser_pinned); not in load_pipeline.
         if effective_speed in (SPEED_DEFAULT, SPEED_MAX) and dense_compile_held:
             logger.info(
@@ -15759,6 +15789,14 @@ class VideoBackend:
                     draft_decode = draft_decode,
                     family = getattr(state.family, "name", None),
                 ) or video_batch.load_decline_reason(state)
+                if declined is None:
+                    declined = video_batch.auto_shape_decline(
+                        state.family,
+                        width = canvas_w,
+                        height = canvas_h,
+                        num_frames = run_num_frames,
+                        steps = steps,
+                    )
                 if declined is None:
                     declined = self._batch_engine_decline(state)
                 if declined is None and getattr(state, "cache_auto", False):
@@ -17649,6 +17687,7 @@ class VideoBackend:
                                 previewer.set_render_size(h, w) if previewer is not None else None
                             ),
                             fused_guidance = ltx25_fused,
+                            speed_mode = state.speed_mode,
                         )
 
                 started = time.monotonic()
