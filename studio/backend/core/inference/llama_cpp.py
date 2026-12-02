@@ -546,6 +546,7 @@ from state.tool_approvals import (
     new_approval_id,
     decision_reason,
     note_host_access,
+    sandbox_paths_for_card,
     wait_tool_decision,
 )
 from utils.paths.path_utils import _is_wsl, is_appledouble_metadata
@@ -818,6 +819,7 @@ class GgufLoadIntent:
     mtp_draft_path: Optional[str] = None
     dspark_draft_path: Optional[str] = None
     dflash_draft_path: Optional[str] = None
+    gguf_lora_path: Optional[str] = None
     hf_repo: Optional[str] = None
     hf_variant: Optional[str] = None
     hf_token: Optional[str] = None
@@ -5513,10 +5515,7 @@ def _reasoning_preserve_from_args_or_env(
 def _template_preserves_thinking_by_default(template: str, context: Mapping) -> bool:
     """Whether ``template`` replays an earlier turn's reasoning with preserve_thinking
     omitted (Qwen3.8's own does, ``|default(false)`` does not); False if unrenderable."""
-    from jinja2.sandbox import ImmutableSandboxedEnvironment
-
-    def _raise(message):
-        raise ValueError(message)
+    from core.inference.chat_template_helpers import compile_runtime_chat_template
 
     marker = "unsloth-preserve-thinking-probe"
     messages = [
@@ -5525,13 +5524,7 @@ def _template_preserves_thinking_by_default(template: str, context: Mapping) -> 
         {"role": "user", "content": "q2"},
     ]
     try:
-        jinja = ImmutableSandboxedEnvironment(
-            trim_blocks = True,
-            lstrip_blocks = True,
-            extensions = ["jinja2.ext.loopcontrols", "jinja2.ext.do"],
-        )
-        jinja.globals.update(raise_exception = _raise, strftime_now = lambda fmt: time.strftime(fmt))
-        rendered = jinja.from_string(template).render(
+        rendered = compile_runtime_chat_template(template, trim_blocks = True).render(
             **{**context, "messages": messages, "add_generation_prompt": True}
         )
     except Exception:
@@ -7089,6 +7082,36 @@ def _sidecar_adapter_bytes(extra_args: Optional[Iterable[str]]) -> Optional[int]
     return total
 
 
+def _with_studio_lora(extra_args: Optional[Iterable[str]], lora_path: Optional[str]) -> list[str]:
+    args = [str(a) for a in extra_args] if extra_args else []
+    if lora_path:
+        args += ["--lora", lora_path]
+    return args
+
+
+def _without_studio_lora(
+    extra_args: Optional[Iterable[str]], lora_path: Optional[str]
+) -> list[str]:
+    """Strips the last matching ``--lora`` pair: Studio's, which is appended last."""
+    args = [str(a) for a in extra_args] if extra_args else []
+    if lora_path:
+        for i in range(len(args) - 2, -1, -1):
+            if args[i] == "--lora" and args[i + 1] == lora_path:
+                return args[:i] + args[i + 2 :]
+    return args
+
+
+def _lora_file_identity(path: Optional[str]) -> Optional[tuple]:
+    """A re-export to the same path is a different adapter."""
+    if not path:
+        return None
+    try:
+        stat = Path(path).stat()
+        return (str(Path(path).resolve()), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    except (OSError, RuntimeError):
+        return ("missing", path)
+
+
 def _extra_args_draft_offloaded_to_cpu(
     extra_args: Optional[Iterable[str]], env: Optional[Mapping[str, str]] = None
 ) -> bool:
@@ -7561,6 +7584,29 @@ def _named_batch_sizes(
         except (TypeError, ValueError):
             continue
     return values["batch"], values["ubatch"], named["batch"], named["ubatch"]
+
+
+def _launched_batch_sizes(
+    cmd: Sequence[str], env: Optional[Mapping[str, str]], n_ctx: Optional[int], *, causal: bool
+) -> tuple[int, int]:
+    """Mirrors llama_context: batch capped at a causal n_ctx, ubatch at batch."""
+    args = [str(a) for a in cmd][1:]
+    batch, ubatch, _, _ = _named_batch_sizes(args, env)
+    batch &= 0xFFFFFFFF
+    ubatch &= 0xFFFFFFFF
+    # llama-server lowers batch to ubatch for --embedding/--rerank (server_prepare_params).
+    embedding = {"--embedding", "--embeddings", "--rerank", "--reranking"}
+    if ubatch and batch > ubatch and any(_flag_name(a) in embedding for a in args):
+        batch = ubatch
+    ubatch = ubatch or batch
+    # A positive -c is the unpadded n_ctx llama_context caps with (--fit only changes -c 0).
+    try:
+        n_ctx = parse_ctx_override(args) or n_ctx
+    except ValueError:
+        pass
+    if causal and n_ctx and n_ctx > 0:
+        batch = min(batch, int(n_ctx))
+    return batch, min(batch, ubatch)
 
 
 def _extra_args_n_ubatch(
@@ -9113,7 +9159,8 @@ def client_tool_calls_in(
         if name not in client_tool_names:
             continue
         arguments = function.get("arguments")
-        if arguments is None:
+        # A no-argument call can stream as a bare name; the caller json.loads what it gets.
+        if arguments is None or (isinstance(arguments, str) and not arguments.strip()):
             arguments = "{}"
         elif not isinstance(arguments, str):
             arguments = json.dumps(arguments, ensure_ascii = False)
@@ -9160,6 +9207,8 @@ class LlamaCppBackend:
         self._last_carveout_advice: Optional[dict] = None
         self._model_identifier: Optional[str] = None
         self._gguf_path: Optional[str] = None
+        self._gguf_lora_path: Optional[str] = None
+        self._gguf_lora_identity: Optional[tuple] = None
         # A local link can be retargeted while _gguf_path stays the same.
         self._gguf_load_identity: Optional[tuple] = None
         self._hf_repo: Optional[str] = None
@@ -9436,6 +9485,7 @@ class LlamaCppBackend:
         # Not on GgufLoadIntent: a provenance field there would force duplicate reloads.
         self._loaded_by_user_action: bool = False
         self._n_ubatch: int = self._DEFAULT_N_UBATCH
+        self._launched_batch_sizes: Optional[tuple[int, int]] = None
         self._flash_attn_enabled: bool = True
         self._effective_cache_types: tuple[str, str] = ("f16", "f16")
         # The pair this load ASKED for, before any launch-time rewrite.
@@ -9713,6 +9763,11 @@ class LlamaCppBackend:
         return self._gguf_path
 
     @property
+    def gguf_lora(self) -> Optional[str]:
+        lora = getattr(self, "_gguf_lora_path", None)
+        return os.path.basename(lora) if lora else None
+
+    @property
     def hf_repo(self) -> Optional[str]:
         """HF repo of the loaded model, or None for local/native file loads."""
         return self._hf_repo
@@ -9885,6 +9940,16 @@ class LlamaCppBackend:
     def requested_n_ubatch(self) -> Optional[int]:
         """--ubatch-size the last load asked for; None means llama.cpp default."""
         return self._requested_n_ubatch
+
+    @property
+    def effective_n_batch(self) -> Optional[int]:
+        sizes = getattr(self, "_launched_batch_sizes", None)
+        return sizes[0] if sizes else None
+
+    @property
+    def effective_n_ubatch(self) -> Optional[int]:
+        sizes = getattr(self, "_launched_batch_sizes", None)
+        return sizes[1] if sizes else None
 
     @property
     def requested_load_mode(self) -> Optional[str]:
@@ -22223,6 +22288,8 @@ class LlamaCppBackend:
         # A diffusion model must not report the last model's vision state.
         self._disable_vision = False
         self._engram_precision = None
+        self._gguf_lora_path = None
+        self._gguf_lora_identity = None
         self._vision_disabled_by_user = False
         self._is_audio = False  # clear any prior TTS/audio model's routing flag
         self._model_identifier = model_identifier
@@ -22247,6 +22314,7 @@ class LlamaCppBackend:
         self._mixed_split_flags = []
         self._memory_pending_launch = None
         self._n_ubatch = self._DEFAULT_N_UBATCH
+        self._launched_batch_sizes = None
         self._requested_n_batch = None
         self._requested_n_ubatch = None
         # The runner passes none of these, so a previous GGUF's values must not be reported.
@@ -23523,10 +23591,14 @@ class LlamaCppBackend:
         # Metadata, not filenames: an adapter may declare a chat arch; a merged LoRA is a full model.
         # Checked before the walk gate: a type that was read is definitive even from a partial prefix.
         if getattr(self, "_gguf_type", None) == "adapter":
-            return (
-                "This GGUF is a LoRA adapter and needs a matching base model. "
-                "Select a full model GGUF for chat, or use this adapter with its base model."
-            )
+            # A resolved pair never gets here; name the base this adapter needs.
+            from utils.models.gguf_lora import missing_base_refusal, resolve_gguf_lora
+            try:
+                target = resolve_gguf_lora(gguf_path) if gguf_path else None
+            except Exception as e:  # noqa: BLE001 -- the refusal stands without the name
+                logger.debug("LoRA GGUF base lookup failed for %s: %s", gguf_path, e)
+                target = None
+            return missing_base_refusal(target.base_name if target is not None else None)
         decision_type = (getattr(self, "_decision_type", None) or "").strip().lower()
         if decision_type in _DECISION_ONLY_GGUF_TYPES:
             return (
@@ -26285,6 +26357,22 @@ class LlamaCppBackend:
         ctx_checkpoints = intent.ctx_checkpoints
         cache_ram = intent.cache_ram
         extra_args = list(intent.extra_args) if intent.extra_args is not None else None
+        # Rides the extras for sizing and argv; the commit strips it, so reloads never inherit it.
+        gguf_lora_path = (
+            intent.gguf_lora_path if intent.gguf_lora_path and intent.gguf_path else None
+        )
+        _caller_extra_args_none = extra_args is None
+
+        def _pv_caller_extras(args):
+            stripped = _without_studio_lora(args, gguf_lora_path) if args is not None else None
+            if stripped is None or (_caller_extra_args_none and not stripped):
+                return None
+            return tuple(stripped)
+
+        if gguf_lora_path:
+            if not Path(gguf_lora_path).is_file():
+                raise FileNotFoundError(f"LoRA adapter GGUF not found: {gguf_lora_path}")
+            extra_args = _with_studio_lora(extra_args, gguf_lora_path)
         custom_mmproj = _extra_args_device(extra_args, {"--mmproj", "-mm"})
         if custom_mmproj is not None:
             mmproj_path = self._resolve_launch_mmproj_path(
@@ -26365,7 +26453,7 @@ class LlamaCppBackend:
                     gpu_memory_mode = gpu_memory_mode,
                     gpu_layers = gpu_layers,
                     n_cpu_moe = n_cpu_moe,
-                    extra_args = tuple(extra_args) if extra_args is not None else None,
+                    extra_args = _pv_caller_extras(extra_args),
                     tensor_parallel = False,
                     tensor_split = None,
                 )
@@ -26984,6 +27072,11 @@ class LlamaCppBackend:
             # Block-diffusion GGUFs (DiffusionGemma) cannot run on llama-server;
             # serve them with the diffusion runner (same OpenAI-compat interface).
             if self._is_diffusion:
+                if gguf_lora_path:
+                    raise ValueError(
+                        "A LoRA adapter GGUF applies only to a chat model llama-server runs, "
+                        "not to this diffusion model."
+                    )
                 # The diffusion runner cannot translate Vulkan ordinals to CUDA IDs.
                 if is_vulkan_backend and gpu_ids and gpu_ids_are_vulkan_ordinals is not False:
                     raise ValueError(_VULKAN_DIFFUSION_GPU_IDS_ERROR)
@@ -35150,6 +35243,8 @@ class LlamaCppBackend:
                 self._is_vision = effective_is_vision
                 self._disable_vision = bool(disable_vision)
                 self._engram_precision = engram_swap.table.precision if engram_swap else None
+                self._gguf_lora_path = gguf_lora_path
+                self._gguf_lora_identity = _lora_file_identity(gguf_lora_path)
                 # is_vision, not effective_is_vision (this load detached the projector on purpose); text-only, audio-only and arg-dropped cases must not blame the switch.
                 self._vision_disabled_by_user = bool(
                     is_vision and disable_vision and _dv_dropped_image_projector
@@ -36583,14 +36678,21 @@ class LlamaCppBackend:
                         self._n_ubatch,
                         self._kv_cache_context_total,
                     )
+                self._launched_batch_sizes = _launched_batch_sizes(
+                    _last_spawn_cmd,
+                    env,
+                    self._kv_cache_context_total,
+                    causal = not self.is_embedding_gguf,
+                )
 
                 # Commit caller intent only after _healthy, so a failed start cannot poison the next inheritance check. None keeps prior, [] clears, list sets.
-                if extra_args is not None:
+                if extra_args is not None and not (gguf_lora_path and _caller_extra_args_none):
                     # Persist device-stripped extras so a later reload cannot resurrect the dropped --device.
-                    self._extra_args = (
+                    self._extra_args = _without_studio_lora(
                         self._strip_device_extra_args(extra_args)
                         if _gpu_ids_own_device_flags
-                        else list(extra_args)
+                        else list(extra_args),
+                        gguf_lora_path,
                     )
                     # Budget this child was sized for; None if placement never used it. Committed with known-good state.
                     _pv_requested = (
@@ -36602,10 +36704,11 @@ class LlamaCppBackend:
                             else extra_args
                         )
                     )
-                    self._requested_extra_args = (
+                    self._requested_extra_args = _without_studio_lora(
                         self._strip_device_extra_args(_pv_requested)
                         if _gpu_ids_own_device_flags
-                        else list(_pv_requested)
+                        else list(_pv_requested),
+                        gguf_lora_path,
                     )
                     self._extra_args_source = (model_identifier, hf_variant)
                 # A re-fit replay records what launched, which is what the client replays next.
@@ -37383,6 +37486,12 @@ class LlamaCppBackend:
             getattr(self, "_engram_precision", None) or ""
         ).upper():
             return False
+        if (intent.gguf_lora_path or None) != (getattr(self, "_gguf_lora_path", None) or None):
+            return False
+        if intent.gguf_lora_path and _lora_file_identity(intent.gguf_lora_path) != getattr(
+            self, "_gguf_lora_identity", None
+        ):
+            return False
         custom_mmproj = _extra_args_device(intent.extra_args, {"--mmproj", "-mm"})
         source_path = intent.gguf_path
         if source_path is None and custom_mmproj is not None:
@@ -37558,6 +37667,8 @@ class LlamaCppBackend:
             self._vision_disabled_by_user = False
             self._engram_precision = None
             self._launch_ple = None
+            self._gguf_lora_path = None
+            self._gguf_lora_identity = None
             self._is_audio = False
             self._audio_type = None
             self._audio_probed = False
@@ -37592,6 +37703,7 @@ class LlamaCppBackend:
             self._vram_fraction_pending = None
             self._loaded_by_user_action = False
             self._n_ubatch = self._DEFAULT_N_UBATCH
+            self._launched_batch_sizes = None
             self._flash_attn_enabled = True
             self._effective_cache_types = ("f16", "f16")
             self._requested_cache_types = ("f16", "f16")
@@ -38997,6 +39109,9 @@ class LlamaCppBackend:
         ple = self._ple_path_for(getattr(self, "_gguf_path", None))
         if ple and ple not in files:
             files.append(ple)
+        lora = getattr(self, "_gguf_lora_path", None)
+        if lora and lora not in files:
+            files.append(lora)
         return files
 
     def _prompt_cache_off(self) -> bool:
@@ -41277,6 +41392,7 @@ class LlamaCppBackend:
         chat_template_kwargs: Optional[dict],
         continue_final_message: bool = False,
         cancel_event = None,
+        prompt_tokens: Optional[int] = None,
     ) -> Optional[int]:
         budget = self._room_thinking_budget(
             messages,
@@ -41287,6 +41403,7 @@ class LlamaCppBackend:
             chat_template_kwargs,
             continue_final_message,
             cancel_event,
+            prompt_tokens,
         )
         if not continue_final_message or (cancel_event is not None and cancel_event.is_set()):
             return budget
@@ -41328,6 +41445,7 @@ class LlamaCppBackend:
         chat_template_kwargs: Optional[dict],
         continue_final_message: bool = False,
         cancel_event = None,
+        prompt_tokens: Optional[int] = None,
     ) -> Optional[int]:
         if (
             enable_thinking is False
@@ -41340,6 +41458,10 @@ class LlamaCppBackend:
         server_budget = getattr(self, "_reasoning_budget", -1)
         if requested is None and server_budget >= 0:
             requested = server_budget
+        if prompt_tokens is not None:
+            return cut_thought.window_budget(
+                self._effective_context_length, prompt_tokens, max_tokens, requested
+            )
         try:
             prompt = self.count_chat_tokens(
                 self._countable_messages(messages),
@@ -44046,6 +44168,12 @@ class LlamaCppBackend:
                     start_event["awaiting_confirmation"] = needs_confirm
                     if image_share is not None:
                         start_event["image_disclosure"] = image_share["disclosure"]
+                    if needs_confirm:
+                        sandbox_paths = sandbox_paths_for_card(
+                            decision.tool_name, decision.arguments, session_id, sandbox_level
+                        )
+                        if sandbox_paths is not None:
+                            start_event["sandbox_paths"] = sandbox_paths
 
                     try:
                         # Gated calls are not running yet; a counting badge while waiting on a human reads as a hang.
