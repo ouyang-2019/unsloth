@@ -285,9 +285,12 @@ def model_facts(
     target_modules: Optional[list] = None,
     gradient_checkpointing: str = "unsloth",
     optimizer: str = "adamw_8bit",
+    gguf_file: Optional[str] = None,
 ) -> dict:
     from utils.hardware import hardware as hw
 
+    if gguf_file:
+        return _gguf_facts(gguf_file, batch_size, max_seq_length)
     facts: dict = {
         "required_gb": None,
         "per_gpu_gb": {},
@@ -436,6 +439,186 @@ def _routed_expert_gb(config, four_bit: bool) -> Optional[float]:
         return round(elements * per_element / (1024**3), 3) if elements > 0 else None
     except Exception:  # noqa: BLE001 -- no figure keeps Automatic off expert parallel
         return None
+
+
+# F32 / F16 / BF16: the packed load casts them to the load dtype (Core's _UNPACKED_TYPES).
+_GGUF_UNPACKED_TYPES = frozenset({0, 1, 30})
+_GGUF_BLOCK = re.compile(r"blk\.\d+\.")
+_GGUF_EXPERTS = re.compile(r"blk\.\d+\.ffn_(?:gate|up|down|gate_up)_exps\.")
+_GGUF_SIZES: dict = {}
+
+
+def _gguf_dense_blocks(tensors: dict) -> set:
+    """Block tensors the packed load makes dense (Core's gguf_layer_bytes): gate / up expert stacks of differing
+    types (merged into one gate_up_proj) and 2-D weights with a folded F32 `.scale`."""
+    dense = set()
+    for name, (elements, _n_bytes, ggml_type, _rank) in tensors.items():
+        if name.endswith(".ffn_gate_exps.weight"):
+            up = tensors.get(name.replace(".ffn_gate_exps.", ".ffn_up_exps."))
+            if (
+                up is not None
+                and up[2] != ggml_type
+                and not {up[2], ggml_type} <= _GGUF_UNPACKED_TYPES
+            ):
+                dense |= {name, name.replace(".ffn_gate_exps.", ".ffn_up_exps.")}
+        elif name.endswith(".scale") and ggml_type == 0 and elements == 1:
+            weight = tensors.get(name[: -len(".scale")] + ".weight")
+            if weight is not None and weight[3] == 2:
+                dense.add(name[: -len(".scale")] + ".weight")
+    return dense
+
+
+# Core's GGUF_ARCH_LOAD_HOOKS tables: left in the GGUF and bound to a FrozenTableStore (host RAM / disk / GPU).
+_GGUF_FROZEN_TABLES = {
+    "deepseek41": ("per_layer_token_embd.weight",),
+    "qwen4exp": ("per_layer_token_embd.weight",),
+}
+# Auto's on-GPU size threshold; mirrors unsloth_zoo's frozen_table_store._SMALL_TABLE_BYTES.
+_SMALL_TABLE_BYTES = 256 << 20
+
+
+def _frozen_table_mode() -> str:
+    return os.environ.get("UNSLOTH_FROZEN_TABLE", "auto").strip().lower()
+
+
+def _gguf_table_slices(architecture: Optional[str], path: str, n_bytes: int) -> list:
+    """Packed bytes of each FrozenTableStore the load binds: DeepSeek-V4.1 binds one per engram layer's rows."""
+    if architecture != "deepseek41":
+        return [n_bytes]
+    from utils.models.gguf_metadata import read_gguf_ints
+
+    prefix = "deepseek41.ple."
+    kv = read_gguf_ints(
+        path, [prefix + k for k in ("layers", "ngram_size", "heads_per_ngram", "head_vocab_sizes")]
+    )
+    try:
+        layers, sizes = len(kv[prefix + "layers"]), kv[prefix + "head_vocab_sizes"]
+        per_layer = (kv[prefix + "ngram_size"] - 1) * kv[prefix + "heads_per_ngram"]
+    except (KeyError, TypeError):
+        return [n_bytes]
+    total = sum(sizes)
+    if not layers or per_layer <= 0 or len(sizes) != per_layer * layers or not total:
+        return [n_bytes]
+    return [
+        n_bytes * sum(sizes[i * per_layer : (i + 1) * per_layer]) // total for i in range(layers)
+    ]
+
+
+def _gguf_table_gpu_bytes(architecture: Optional[str], path: str, tensors: dict) -> dict:
+    """{table tensor: packed bytes its stores put on the GPU}. Auto's under-5%-of-free-VRAM rule is unknowable
+    here, so such a store counts as off the GPU, as in Studio's HF estimate."""
+    mode = _frozen_table_mode()
+    placement = {}
+    for name in _GGUF_FROZEN_TABLES.get(architecture or "", ()):
+        if name in tensors:
+            slices = _gguf_table_slices(architecture, path, tensors[name][1])
+            placement[name] = sum(
+                b for b in slices if mode == "gpu" or (mode == "auto" and b <= _SMALL_TABLE_BYTES)
+            )
+    return placement
+
+
+def gguf_packed_sizes(gguf_file: str) -> Optional[dict]:
+    """Bytes a gguf_packed load holds, from the header of every shard, by Core's gguf_layer_bytes rule:
+    quantized block tensors stay packed, the rest (embeddings, lm_head, F32 / F16 / BF16) costs at least 16 bit.
+    A frozen n-gram / engram table costs its packed bytes on the GPU, nothing when the store keeps it off the GPU,
+    and is not counted as model parameters."""
+    from pathlib import Path
+
+    from utils.models.model_config import colocated_split_shards
+
+    shards, complete = colocated_split_shards(Path(gguf_file))
+    if not complete or not shards:
+        return None
+    try:
+        key = (
+            tuple((str(p), p.stat().st_size, p.stat().st_mtime_ns) for p in shards),
+            _frozen_table_mode(),
+        )
+    except OSError:
+        return None
+    if key in _GGUF_SIZES:
+        return _GGUF_SIZES[key]
+    sizes: Optional[dict] = {"held_bytes": 0, "elements": 0, "is_moe": False}
+    try:
+        from gguf.constants import GGML_QUANT_SIZES
+
+        from hub.utils.gguf_header_delta import _MAX_HEADER_BYTES, _layout_of_local
+
+        # Not gguf.GGUFReader: it decodes every tokenizer KV (~7 s on an 8B).
+        tensors = {}
+        for shard in shards:
+            for raw_name, dims, ggml_type, _offset in _layout_of_local(
+                shard, _MAX_HEADER_BYTES
+            ).tensors:
+                elements = 1
+                for dim in dims:
+                    elements *= int(dim)
+                block, type_size = GGML_QUANT_SIZES[ggml_type]
+                tensors[raw_name.decode("utf-8", "replace")] = (
+                    elements,
+                    elements // block * type_size,
+                    ggml_type,
+                    len(dims),
+                )
+        dense = _gguf_dense_blocks(tensors)
+        from utils.models.gguf_metadata import read_gguf_architecture
+
+        tables = _gguf_table_gpu_bytes(
+            read_gguf_architecture(str(shards[0])), str(shards[0]), tensors
+        )
+        for name, (elements, n_bytes, ggml_type, _rank) in tensors.items():
+            if name in tables:
+                sizes["held_bytes"] += tables[name]
+                continue
+            packed = (
+                _GGUF_BLOCK.match(name)
+                and ggml_type not in _GGUF_UNPACKED_TYPES
+                and name not in dense
+            )
+            sizes["held_bytes"] += n_bytes if packed else max(n_bytes, elements * 2)
+            sizes["elements"] += elements
+            sizes["is_moe"] = sizes["is_moe"] or bool(_GGUF_EXPERTS.match(name))
+    except Exception:  # noqa: BLE001 -- unreadable header or unknown quant type: plan without a size
+        sizes = None
+    if sizes is not None and not sizes["elements"]:
+        sizes = None
+    _GGUF_SIZES[key] = sizes
+    return sizes
+
+
+def _gguf_facts(gguf_file: str, batch_size: int, max_seq_length: int) -> dict:
+    """Packed weights plus LoRA, activations and CUDA overhead as estimate_required_model_memory_gb's
+    config-less LoRA estimate charges them (a GGUF has no config.json)."""
+    facts: dict = {
+        "required_gb": None,
+        "per_gpu_gb": {},  # FSDP2 keeps packed blocks replicated, so no sharded figure
+        "is_moe": False,
+        "family": "",
+        "multimodal": False,
+        "hybrid": False,
+        "windowed": False,
+        "mode": "lora",
+        "trainer": "sft",
+        "expert_gb": None,
+        "prequantized": False,
+        "quant_method": None,
+        "adapter": False,
+        "safetensors": False,
+    }
+    sizes = gguf_packed_sizes(gguf_file)
+    if sizes is None:
+        return facts
+    from utils.hardware.vram_estimation import CUDA_OVERHEAD_BYTES
+
+    gib = 1024**3
+    dense_gb = sizes["elements"] * 2 / gib
+    lora_gb = dense_gb * 0.04
+    act_gb = dense_gb * 0.15 * (batch_size / 4) * (max_seq_length / 2048)
+    required = sizes["held_bytes"] / gib + lora_gb + act_gb + CUDA_OVERHEAD_BYTES / gib
+    facts["required_gb"] = round(required, 2)
+    facts["is_moe"] = sizes["is_moe"]
+    return facts
 
 
 def _config_traits(config) -> dict:
@@ -615,6 +798,20 @@ def _parse_spec(raw: str, world: int) -> dict:
             f"The layout {raw!r} uses {dp * model_ranks} GPUs; this run has {world}.",
         )
     sizes["dp"] = dp
+    translate = getattr(env, "translate", None)
+    if translate is not None and sizes["ep"] > 1:
+        # Core's launch-time ep divisibility check, so the run is refused before any spawn. Its other refusals
+        # (ep x tp / pp / fsdp) are left to _core_check, which names them parallel_unsupported with a hint.
+        try:
+            translate(spec, environ = {"WORLD_SIZE": str(world)})
+        except ValueError as exc:
+            if "must divide" in str(exc):
+                raise ParallelPlanError(
+                    "parallel_world_mismatch",
+                    CUSTOM,
+                    f"The layout {raw!r} splits the experts over ep={sizes['ep']} GPUs, which must divide the "
+                    f"{dp * sizes['cp']} data-parallel GPUs; this run has {world}.",
+                ) from None
     sizes["fsdp"] = bool(spec.get("fsdp")) or int(spec.get("dp_shard", 1) or 1) > 1
     sizes["cp_backend"] = spec.get("cp_backend")
     sizes["pp_schedule"] = spec.get("pp_schedule")
@@ -1218,6 +1415,7 @@ def plan_for_request(
             target_modules = request.get("target_modules"),
             gradient_checkpointing = request.get("gradient_checkpointing") or "unsloth",
             optimizer = request.get("optim") or "adamw_8bit",
+            gguf_file = request.get("gguf_file"),
         )
     try:
         return plan(request, host, model)
